@@ -4337,7 +4337,20 @@ function Invoke-HypervS2dConfiguration {
     # off, and both ride the restart Hyper-V owes.
     $domainJoined = $false
     if (Test-HypervDomainJoinWanted -Hyperv $hyperv) {
-        $domainJoined = Invoke-HypervDomainJoin -Hyperv $hyperv
+        $join = Get-ConfigValue -InputObject $hyperv -Name "domainJoin"
+        if ([bool](Get-ConfigValue -InputObject $join -Name "alreadyJoined" -Default $false)) {
+            # The design says the nodes are members already. Verified, never acted on: a
+            # node outside the domain stops here rather than being joined with a
+            # credential the design deliberately does not carry.
+            $domain = ([string](Get-ConfigText -InputObject $join -Name "domain" -Default "")).Trim()
+            if ([string]::IsNullOrWhiteSpace($domain) -or (-not (Test-HypervInDomain -Domain $domain))) {
+                return (New-RoleResult -Status "Failed" -Message ("The design says this node is already a member of '{0}' and it is not. Join it by hand, or switch 'already domain members' off and give the design a join account." -f $domain))
+            }
+            Write-Log "Already in '$domain' - this design joins nothing" -Tag "Info"
+        }
+        else {
+            $domainJoined = Invoke-HypervDomainJoin -Hyperv $hyperv
+        }
     }
     else {
         if (-not (Set-HypervS2dWorkgroupPrerequisite -S2d $s2d -Hyperv $hyperv)) {

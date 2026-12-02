@@ -7,6 +7,8 @@ logs/
 # Installers the run fetches (Windows Admin Center is ~130 MB)
 downloads/
 
+HYPERV-S2D-RUNBOOK.txt
+
 # Example builds
 examples/*
 

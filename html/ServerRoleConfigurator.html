@@ -6122,7 +6122,10 @@ function defaultHyperv() {
       domain: "",
       joinUser: "",
       joinPassword: "",
-      ouPath: ""
+      ouPath: "",
+      /* Two-node mode only: the nodes are members already, so the run verifies the
+         membership and never joins - and the design carries no join account. */
+      alreadyJoined: false
     },
     /* The one role besides Exchange that installs its own feature, and for a better
        reason: a host cannot be configured before it is a hypervisor. */
@@ -8742,10 +8745,10 @@ function validateHypervS2dSection(issues, error, warn) {
     if (!/^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}$/.test(String(join.domain || "").trim())) {
       error("Hyper-V", "The domain join needs a fully qualified domain name, like ad.lab.invalid.", "hyperv.domainJoin.domain");
     }
-    if (!String(join.joinUser || "").trim()) {
+    if (!join.alreadyJoined && !String(join.joinUser || "").trim()) {
       error("Hyper-V", "The domain join needs an account allowed to create the computer objects.", "hyperv.domainJoin.joinUser");
     }
-    if (!String(join.joinPassword || "")) {
+    if (!join.alreadyJoined && !String(join.joinPassword || "")) {
       error("Hyper-V", "The domain join account has no password. The run cannot ask for one - it happens before the restart, and the leg after it has nobody at the console.", "hyperv.domainJoin.joinPassword");
     }
   }
@@ -24159,6 +24162,9 @@ function renderHypervTabs() {
 
 function renderHypervDomainJoinCard() {
   const join = state.hyperv.domainJoin;
+  /* The two-node mode's own switch, and only its: the single host always joins. */
+  const s2dMode = state.hyperv.mode === "s2dCluster";
+  const member = s2dMode && !!join.alreadyJoined;
 
   return cardOpen("identity.svg", "Domain join", "Whether this host is a member server at all",
       '<span class="pill status ' + (join.enabled ? "on" : "off") + '">' +
@@ -24170,7 +24176,18 @@ function renderHypervDomainJoinCard() {
         "host whose domain controllers are <strong>virtual machines on that host</strong> has a dependency loop waiting for the next power " +
         "cut. Turn it on when the directory lives somewhere else - a cluster needs one, and Windows Admin Center is far more " +
         "useful with one.") }) +
-    (join.enabled
+    (join.enabled && s2dMode
+      ? toggleField({ label: "The nodes are already domain members", path: "hyperv.domainJoin.alreadyJoined", rerender: true,
+          sub: hintPair("The run checks the membership and joins nothing.",
+            "For nodes somebody joined by hand or that a deployment tool delivers as members. The design then carries no join " +
+            "account, and a node that turns out <strong>not</strong> to be in this domain stops its run instead of being joined.") })
+      : "") +
+    (join.enabled && member
+      ? fieldText({ label: "Domain", path: "hyperv.domainJoin.domain", rerender: true, spellcheck: false,
+          required: true, placeholder: "ad.lab.invalid",
+          hint: "The domain the nodes are in. It is the suffix every node and the cluster name are reached by." })
+      : "") +
+    (join.enabled && !member
       ? '<div class="grid-2">' +
           fieldText({ label: "Domain", path: "hyperv.domainJoin.domain", rerender: true, spellcheck: false,
             required: true, placeholder: "ad.lab.invalid",
@@ -25271,8 +25288,14 @@ function buildHypervSection(includeSecrets) {
   return {
     mode: (hyperv.mode === "s2dCluster") ? "s2dCluster" : "singleHost",
     computerName: String(hyperv.computerName || "").trim(),
-    domainJoin: {
+    /* A member design ships no join account - a credential the run will never use has
+       no business in the file. */
+    domainJoin: (hyperv.mode === "s2dCluster" && join.enabled && join.alreadyJoined)
+      ? { enabled: true, alreadyJoined: true, domain: String(join.domain || "").trim(),
+          joinUser: "", joinPassword: "", ouPath: "" }
+      : {
       enabled: !!join.enabled,
+      alreadyJoined: false,
       domain: String(join.domain || "").trim(),
       joinUser: String(join.joinUser || "").trim(),
       joinPassword: String(join.joinPassword || ""),
@@ -25427,7 +25450,7 @@ function applyHypervDocument(target, source) {
   const pool = storage.pool || {};
 
   const join = source.domainJoin || {};
-  ["enabled", "domain", "joinUser", "joinPassword", "ouPath"].forEach(function (key) {
+  ["enabled", "domain", "joinUser", "joinPassword", "ouPath", "alreadyJoined"].forEach(function (key) {
     if (typeof join[key] !== "undefined") { target.domainJoin[key] = join[key]; }
   });
   if (typeof source.mode !== "undefined") {
