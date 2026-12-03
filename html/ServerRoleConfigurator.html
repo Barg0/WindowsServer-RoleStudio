@@ -4277,6 +4277,16 @@ const ACME_DNS_PLUGINS = [
    registering once the certificate comes from somewhere that expires. */
 function defaultWac() {
   return {
+    /* Two products out of one installer since 2611, and one machine runs exactly one of
+       them: `administration` is the gateway this blade always built, `virtualization` is
+       vMode - the fabric manager for Hyper-V hosts, with a PostgreSQL database of its
+       own. The mode is fixed at install; changing it is a reinstall. */
+    mode: "administration",
+    virtualization: {
+      postgresUser: "postgres",
+      postgresPassword: "",
+      postgresPort: 5432
+    },
     installer: {
       source: "download",
       downloadUrl: "https://aka.ms/WACDownload",
@@ -6545,6 +6555,16 @@ function wacValidationUrls() {
    lifetime somebody picked, and a date somebody picked is a date that arrives. The task
    re-issues it inside its last 30 days, which is the same three steps it already runs
    for the other two. */
+function wacVirtualizationMode() {
+  return state.wac.mode === "virtualization";
+}
+
+/* The installer's own rules for the account it creates. */
+function wacPostgresUserValid(value) {
+  const name = String(value || "").trim();
+  return /^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(name) && !/^pg_/i.test(name);
+}
+
 function wacRenewalRelevant() {
   return wacEnabled() && ["selfSigned", "internalCa", "acme"].indexOf(state.wac.certificate.source) !== -1;
 }
@@ -9416,6 +9436,38 @@ function validateWacSection(issues, error, warn) {
     error("Windows Admin Center", "The installer download URL has to be an <code>https://</code> address.", "wac.installer.downloadUrl");
   }
 
+  if (wacVirtualizationMode()) {
+    const virtualization = wac.virtualization;
+    const postgresPassword = String(virtualization.postgresPassword || "");
+    const postgresPort = Number(virtualization.postgresPort) || 0;
+    if (!wacPostgresUserValid(virtualization.postgresUser)) {
+      error("Windows Admin Center", "The PostgreSQL user has to start with a letter or underscore, hold only letters, digits and " +
+        "underscores, and must not start with <code>pg_</code>.", "wac.virtualization.postgresUser");
+    }
+    if (postgresPort < 1 || postgresPort > 65535) {
+      error("Windows Admin Center", "The PostgreSQL port has to be between 1 and 65535.", "wac.virtualization.postgresPort");
+    }
+    if (/[^\x21-\x7e]|[;"']/.test(postgresPassword)) {
+      error("Windows Admin Center", "The PostgreSQL password may hold printable ASCII only - no spaces, semicolons or quotation marks. " +
+        "The installer refuses anything else.", "wac.virtualization.postgresPassword");
+    }
+    if (wac.installer.allowInstall && !postgresPassword) {
+      warn("Windows Admin Center", "Virtualization Mode has no PostgreSQL password. The installer cannot run silently without one, so the " +
+        "run stops before installing - generate one and keep it, every upgrade asks for it again.");
+    } else if (wac.installer.allowInstall && !state.exportOptions.includeSecrets) {
+      warn("Windows Admin Center", "The PostgreSQL password is typed but <strong>include secrets</strong> is off, so it is stripped from " +
+        "the file and the run stops before installing Virtualization Mode.");
+    }
+    if (source === "generate") {
+      warn("Windows Admin Center", "In Virtualization Mode the installer's own certificate lasts <strong>60 days</strong> and nothing renews " +
+        "it. Pick a certificate source the nightly task can renew.");
+    }
+    if (hypervEnabled()) {
+      warn("Windows Admin Center", "This design also configures Hyper-V. Virtualization Mode belongs on a dedicated server - take the " +
+        "gateway to a machine that is neither a Hyper-V host nor a cluster node.");
+    }
+  }
+
   if (source !== "generate" && names.length === 0) {
     error("Windows Admin Center", "The certificate needs at least one DNS name - the one clients open the gateway by.", "wac.certificate.dnsNames");
   }
@@ -12078,7 +12130,17 @@ function buildWacSection(includeSecrets) {
     };
   }
 
-  return {
+  const vmode = (wac.mode === "virtualization");
+
+  return Object.assign({
+    mode: vmode ? "virtualization" : "administration"
+  }, vmode ? {
+    virtualization: {
+      postgresUser: String(wac.virtualization.postgresUser || "").trim() || "postgres",
+      postgresPassword: includeSecrets ? String(wac.virtualization.postgresPassword || "") : "",
+      postgresPort: Number(wac.virtualization.postgresPort) || 5432
+    }
+  } : {}, {
     installer: {
       source: wac.installer.source,
       downloadUrl: String(wac.installer.downloadUrl || "").trim(),
@@ -12098,7 +12160,7 @@ function buildWacSection(includeSecrets) {
     },
     /* Derived from the names and the port, never typed. */
     validationUrls: wacValidationUrls()
-  };
+  });
 }
 
 /* One section, one task, however many certificates this server holds. Written whenever
@@ -13149,6 +13211,13 @@ function applyAcmePluginArgs(targetAcme, sourceAcme) {
    reads the design it is replacing. validationUrls are not read back at all - they
    are derived from the names, and a stale list in a file should not survive. */
 function applyWacDocument(target, source) {
+  target.mode = (source.mode === "virtualization") ? "virtualization" : "administration";
+  if (source.virtualization) {
+    const virtualization = source.virtualization;
+    target.virtualization.postgresUser = String(virtualization.postgresUser || "postgres");
+    target.virtualization.postgresPassword = String(virtualization.postgresPassword || "");
+    target.virtualization.postgresPort = Number(virtualization.postgresPort) || 5432;
+  }
   if (source.installer) {
     const installer = source.installer;
     target.installer.source = (installer.source === "localPath") ? "localPath" : "download";
@@ -14199,6 +14268,8 @@ function mergeAdcsTierState(target, source) {
 function mergeWacState(target, source) {
   if (!source) { return; }
 
+  if (source.mode === "virtualization") { target.mode = "virtualization"; }
+  Object.assign(target.virtualization, source.virtualization || {});
   Object.assign(target.installer, source.installer || {});
   if (!target.installer.installerPath && target.installer.msiPath) {
     target.installer.installerPath = String(target.installer.msiPath);
@@ -15980,15 +16051,24 @@ function renderHypervRunbook() {
 }
 
 function renderWacRunbook() {
+  const stops = [
+    { icon: "admin-center.svg", where: wacVirtualizationMode() ? "A dedicated, domain-joined server" : "The gateway server",
+      what: "There is no <code>Install-WindowsFeature</code> line for this one: Windows Admin Center ships its own installer, and " +
+        "the run fetches it, installs the v2 Kestrel gateway" +
+        (wacVirtualizationMode() ? " in <strong>Virtualization Mode</strong> with its PostgreSQL database" : "") +
+        ", obtains and binds the certificate, and registers the nightly renewal task with its mail report." }
+  ];
+  if (wacVirtualizationMode()) {
+    stops.push({ icon: "admin-center.svg", where: "The gateway, in a browser", kind: "manual",
+      what: "Hosts and clusters are added in the gateway itself (<strong>Add Resource</strong>, by FQDN): it reaches each host over SMB " +
+        "and WinRM as a local administrator and installs its agent. The agents' certificates are chosen there too, under " +
+        "<strong>Settings - Certificates</strong>: self-signed, or from an AD CS template with <strong>Client Authentication</strong> " +
+        "on which each host's computer account has Read and Enroll." });
+  }
   return runbookCard({
     key: "wac",
-    meta: "One machine, one command",
-    stops: [
-      { icon: "admin-center.svg", where: "The gateway server",
-        what: "There is no <code>Install-WindowsFeature</code> line for this one: Windows Admin Center ships its own installer, and " +
-          "the run fetches it, installs the v2 Kestrel gateway, obtains and binds the certificate, and registers the nightly renewal " +
-          "task with its mail report." }
-    ]
+    meta: wacVirtualizationMode() ? "One machine, then the hosts from its own console" : "One machine, one command",
+    stops: stops
   });
 }
 
@@ -19534,12 +19614,41 @@ function renderAdcsTemplateCard() {
 function renderWacInstallerCard() {
   const installer = state.wac.installer;
   const staged = (installer.source === "localPath");
+  const vmode = wacVirtualizationMode();
+  const virtualization = state.wac.virtualization;
 
   return cardOpen("installer.svg", "Installation", "How the gateway gets onto this server",
+      '<span class="pill status on">' + (vmode ? "vMode" : "Administration") + '</span>' +
       '<span class="pill status ' + (installer.allowInstall ? "on" : "off") + '">' +
         (installer.allowInstall ? (staged ? "Staged file" : "Download") : "Manual") + '</span>',
       { key: "wac-installer", defaultOpen: false }) +
 
+    fieldSelect({ label: "Mode", path: "wac.mode", rerender: true,
+      choices: [{ id: "administration", label: "Administration Mode - the server management gateway" },
+                { id: "virtualization", label: "Virtualization Mode (vMode) - Hyper-V fabric management" }],
+      hint: hintPair("One installer, two products, and a machine runs exactly one of them.",
+        "Chosen at install and fixed afterwards - changing it means uninstalling and installing again, and the two modes " +
+        "are not supported side by side on one server. The run does not switch a gateway that is already installed.") }) +
+    (vmode
+      ? infoBox("<strong>Virtualization Mode needs its own machine.</strong> A dedicated, <strong>domain-joined</strong> Windows Server " +
+          "with 4 cores, 8 GB of memory and 10 GB free - not a Hyper-V host, not a cluster node, and not the server that already " +
+          "runs an Administration Mode gateway. The hosts it manages must be in the same domain and run Windows Server 2025, or " +
+          "2022 with the March 2026 update. It does not manage Storage Spaces Direct yet. The run installs the Visual C++ " +
+          "runtime the installer asks for.") +
+        '<div class="grid-2">' +
+          fieldText({ label: "PostgreSQL user", path: "wac.virtualization.postgresUser", rerender: true, spellcheck: false, pencil: true,
+            invalid: !wacPostgresUserValid(virtualization.postgresUser),
+            hint: "The installer brings its own PostgreSQL and creates this account. Letters, digits and underscores, not starting with <code>pg_</code>." }) +
+          fieldText({ label: "PostgreSQL port", type: "number", path: "wac.virtualization.postgresPort", rerender: true, pencil: true,
+            hint: "Local to the gateway server." }) +
+        '</div>' +
+        secretField({ label: "PostgreSQL password", path: "wac.virtualization.postgresPassword",
+          required: true, placeholder: "Generate one and store it somewhere safe",
+          generate: '<button class="btn sm icon" type="button" id="wacPostgresPasswordGenerate" title="Generate one" aria-label="Generate one">' + SVG_REGEN + '</button>',
+          hint: hintPair("Keep it - every later upgrade of the gateway asks for it again.",
+            "Exported only when <strong>include secrets</strong> is on. The run hands it to the installer the documented way: " +
+            "encrypted with DPAPI on the server, in an answer file the installer deletes. No spaces, semicolons or quotation marks.") })
+      : "") +
     toggleField({ label: "Install it if it is not there", path: "wac.installer.allowInstall", rerender: true,
       sub: "Windows Admin Center has no <code>Install-WindowsFeature</code> line - it ships its own installer. This is the one " +
         "role the run installs rather than only configures." }) +
@@ -28194,6 +28303,13 @@ function credentialRows() {
       path: "hyperv.s2d.witness.cloud.accessKey", value: state.hyperv.s2d.witness.cloud.accessKey,
       why: "The builder configures the quorum with it. Without it the run has to be answered at a console." });
   }
+  if (wacEnabled() && wacVirtualizationMode() && String(state.wac.virtualization.postgresPassword || "").trim()) {
+    rows.push({ id: "wacpostgres", icon: "admin-center.svg", owner: "Windows Admin Center vMode database", kind: "account",
+      where: "PostgreSQL on the gateway server", user: state.wac.virtualization.postgresUser || "postgres",
+      path: "wac.virtualization.postgresPassword", value: state.wac.virtualization.postgresPassword,
+      generated: true,
+      why: "The installer creates it, and every upgrade of the gateway asks for it again." });
+  }
   /* The workgroup file share witness password, which was always in the design and was
      never listed here. Same secret, same page. */
   if (hypervEnabled() && hypervMode() === "s2dCluster" && state.hyperv.s2d.witness.type === "fileShare" &&
@@ -31449,6 +31565,12 @@ function wireMain() {
     }
 
     const id = event.target.closest("button") ? event.target.closest("button").id : "";
+    if (id === "wacPostgresPasswordGenerate") {
+      state.wac.virtualization.postgresPassword = generatePassword();
+      state.exportOptions.includeSecrets = true;
+      render();
+      return;
+    }
     if (id === "s2dWitnessPasswordGenerate") {
       state.hyperv.s2d.witness.fileShare.password = generatePassword();
       state.exportOptions.includeSecrets = true;

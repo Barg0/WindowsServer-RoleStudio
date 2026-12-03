@@ -204,8 +204,96 @@ function Get-WacInstallerPath {
     return $target
 }
 
+# ---------------------------[ Virtualization Mode ]---------------------------
+# Since 2611 one installer carries two products and a machine runs exactly one of them:
+# Administration Mode, the gateway this file always built, and Virtualization Mode
+# (vMode), the Hyper-V fabric manager with a PostgreSQL database of its own. The mode is
+# chosen at install with /Mode= and is fixed afterwards - Microsoft's answer to changing
+# it is a reinstall - so `windowsAdminCenter.mode` decides the install and nothing later.
+#
+# Everything here is written from Microsoft's install page (deploy/install, 2026-11-19)
+# and has NOT been run: /Mode=, /ConfigFile= and its five keys, /CertificateThumbprint=.
+# The administration path below is untouched by it - no switch is added unless the
+# design says virtualization.
+function Test-WacVirtualizationMode {
+    param([object]$WindowsAdminCenter)
+
+    return ((Get-ConfigText -InputObject $WindowsAdminCenter -Name "mode" -Default "administration") -eq "virtualization")
+}
+
+# The Visual C++ 2015-2022 runtime (x64). The interactive installer offers to fetch it
+# through winget; a silent one on a server with no winget just fails, so the run puts it
+# there first. The permalink is Microsoft's own for the current 14.x runtime.
+$script:wacVcRuntimeUrl = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+
+function Test-WacVcRuntime {
+    try {
+        $runtime = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" -ErrorAction Stop
+        return ([int]$runtime.Installed -eq 1)
+    }
+    catch { return $false }
+}
+
+function Install-WacVcRuntime {
+    if (Test-WacVcRuntime) {
+        Write-Log "Visual C++ runtime (x64) already installed" -Tag "Info"
+        return
+    }
+
+    $directory = Join-Path -Path $scriptRootPath -ChildPath "downloads"
+    if (-not (Test-Path -LiteralPath $directory)) { $null = New-Item -Path $directory -ItemType Directory -Force -ErrorAction Stop }
+    $path = Join-Path -Path $directory -ChildPath "vc_redist.x64.exe"
+
+    # A file somebody staged beside the installer is used as it is - the air-gapped case.
+    if (-not (Test-Path -LiteralPath $path)) { Invoke-WacDownload -Url $script:wacVcRuntimeUrl -Destination $path }
+
+    Write-Log "Installing the Visual C++ runtime (x64) - Virtualization Mode needs it" -Tag "Run"
+    $process = Start-Process -FilePath $path -ArgumentList @("/install", "/quiet", "/norestart") -PassThru -Wait -ErrorAction Stop
+    if (($process.ExitCode -ne 0) -and ($process.ExitCode -ne 3010) -and ($process.ExitCode -ne 1638)) {
+        throw "The Visual C++ runtime installer exited with code $($process.ExitCode)."
+    }
+    Write-Log "Visual C++ runtime installed" -Tag "Ok"
+}
+
+# The answer file the installer reads for what it has no switch for. The password must be
+# DPAPI-protected ON this machine BY the account that runs the installer - which is this
+# process, so it is encrypted here, seconds before the installer starts as our child. The
+# installer deletes the file when it has read it; the caller removes it regardless.
+function New-WacVirtualizationAnswerFile {
+    param(
+        [Parameter(Mandatory)][object]$WindowsAdminCenter,
+        [string]$Thumbprint = ""
+    )
+
+    $virtualization = Get-ConfigValue -InputObject $WindowsAdminCenter -Name "virtualization"
+    $user     = Get-ConfigText -InputObject $virtualization -Name "postgresUser" -Default "postgres"
+    $password = Get-ConfigText -InputObject $virtualization -Name "postgresPassword" -Default ""
+    $port     = [int](Get-ConfigValue -InputObject $virtualization -Name "postgresPort" -Default 5432)
+    if ([string]::IsNullOrWhiteSpace($password)) {
+        throw "windowsAdminCenter.virtualization.postgresPassword is empty - Virtualization Mode cannot be installed silently without it."
+    }
+
+    $protected = ConvertTo-SecureString -String $password -AsPlainText -Force | ConvertFrom-SecureString
+
+    $path = Join-Path -Path $env:TEMP -ChildPath ("wac-vmode-{0}.ini" -f ([guid]::NewGuid().ToString("N")))
+    $lines = @(
+        "Mode=Virtualization",
+        "PostgreSQLUsername=$user",
+        "PostgreSQLPassword=$protected",
+        "PostgreSQLPort=$port",
+        "Thumbprint=$Thumbprint"
+    )
+    Set-Content -LiteralPath $path -Value $lines -Encoding ASCII -ErrorAction Stop
+    return $path
+}
+
 function Install-WacGateway {
-    param([Parameter(Mandatory)][object]$WindowsAdminCenter)
+    param(
+        [Parameter(Mandatory)][object]$WindowsAdminCenter,
+        # Virtualization Mode only: the certificate the installer binds itself, which is
+        # the one documented way to put a certificate on a vMode gateway from a script.
+        [string]$Thumbprint = ""
+    )
 
     $installer     = Get-ConfigValue -InputObject $WindowsAdminCenter -Name "installer"
     $installerPath = Get-WacInstallerPath -Installer $installer
@@ -222,6 +310,18 @@ function Install-WacGateway {
     }
     if (-not ($arguments -match "^/HTTPSPortNumber=")) { $arguments += "/HTTPSPortNumber=$port" }
     if (-not ($arguments -match "^/LOG="))             { $arguments += "/LOG=`"$installLog`"" }
+
+    $answerFile = ""
+    if (Test-WacVirtualizationMode -WindowsAdminCenter $WindowsAdminCenter) {
+        Install-WacVcRuntime
+        $answerFile = New-WacVirtualizationAnswerFile -WindowsAdminCenter $WindowsAdminCenter -Thumbprint $Thumbprint
+        if (-not ($arguments -match "^/Mode="))       { $arguments += "/Mode=Virtualization" }
+        if (-not ($arguments -match "^/ConfigFile=")) { $arguments += "/ConfigFile=`"$answerFile`"" }
+        if ((-not [string]::IsNullOrWhiteSpace($Thumbprint)) -and (-not ($arguments -match "^/CertificateThumbprint="))) {
+            $arguments += "/CertificateThumbprint=`"$Thumbprint`""
+        }
+        Write-Log "Virtualization Mode - the installer also sets up its PostgreSQL database" -Tag "Info"
+    }
     $filePath = $installerPath
 
     # A previous attempt that registered the product but never produced a service leaves
@@ -308,6 +408,13 @@ function Install-WacGateway {
             Write-Log "The cleanup did not finish either - check Programs and Features before running again" -Tag "Error"
         }
         throw
+    }
+    finally {
+        # The installer deletes its answer file; this is for the run where it did not get
+        # that far. It holds a DPAPI blob, which is still not something to leave in TEMP.
+        if ((-not [string]::IsNullOrWhiteSpace($answerFile)) -and (Test-Path -LiteralPath $answerFile)) {
+            Remove-Item -LiteralPath $answerFile -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -1172,6 +1279,30 @@ function Test-WacPrerequisite {
     $installer = Get-ConfigValue -InputObject $wac -Name "installer"
     $source    = [string](Get-ConfigValue -InputObject $installer -Name "source" -Default "download")
 
+    # Virtualization Mode's own conditions, checked only while there is still an install
+    # to stop - an installed gateway keeps the mode it has, whatever the design says.
+    if ((Test-WacVirtualizationMode -WindowsAdminCenter $wac) -and (-not (Test-WacInstalled))) {
+        $partOfDomain = $false
+        try { $partOfDomain = [bool](Get-CimInstance -ClassName "Win32_ComputerSystem" -ErrorAction Stop).PartOfDomain } catch { $partOfDomain = $false }
+        if (-not $partOfDomain) {
+            Write-Log "Virtualization Mode needs a domain-joined server - this one is in a workgroup" -Tag "Error"
+            $passed = $false
+        }
+        $virtualization = Get-ConfigValue -InputObject $wac -Name "virtualization"
+        if ([string]::IsNullOrWhiteSpace((Get-ConfigText -InputObject $virtualization -Name "postgresPassword" -Default ""))) {
+            Write-Log "Virtualization Mode needs windowsAdminCenter.virtualization.postgresPassword - export the design with secrets included" -Tag "Error"
+            $passed = $false
+        }
+        $hypervisor = $null
+        try { $hypervisor = Get-WindowsFeature -Name "Hyper-V" -ErrorAction Stop } catch { $hypervisor = $null }
+        if (($null -ne $hypervisor) -and ($hypervisor.InstallState -eq "Installed")) {
+            Write-Log "This server is a Hyper-V host - Microsoft wants Virtualization Mode on a dedicated machine, and not on a cluster node" -Tag "Warn"
+        }
+    }
+    if ((Test-WacVirtualizationMode -WindowsAdminCenter $wac) -and (Test-WacInstalled)) {
+        Write-Log "Design says Virtualization Mode. An installed gateway keeps its mode - changing it is an uninstall and a fresh run" -Tag "Info"
+    }
+
     if (-not (Test-WacInstalled)) {
         if (-not [bool](Get-ConfigValue -InputObject $installer -Name "allowInstall" -Default $true)) {
             Write-Log "Windows Admin Center is not installed and installer.allowInstall is false" -Tag "Error"
@@ -1221,7 +1352,18 @@ function Invoke-WacConfiguration {
     $port      = [int](Get-ConfigValue -InputObject $installer -Name "port" -Default 443)
 
     if (-not (Test-WacInstalled)) {
-        Install-WacGateway -WindowsAdminCenter $wac
+        if (Test-WacVirtualizationMode -WindowsAdminCenter $wac) {
+            # The certificate first, so the installer binds it itself - the one way to
+            # certificate a Virtualization Mode gateway that Microsoft documents for a
+            # script. The resolve below then finds the same certificate and the binding
+            # step confirms it; that second half is what the nightly renewal relies on,
+            # and on this mode it is unproven.
+            $early = [string](Resolve-WacCertificate -Certificate (Get-ConfigValue -InputObject $wac -Name "certificate"))
+            Install-WacGateway -WindowsAdminCenter $wac -Thumbprint $early
+        }
+        else {
+            Install-WacGateway -WindowsAdminCenter $wac
+        }
     }
     else {
         Write-Log "Windows Admin Center is already installed" -Tag "Info"
