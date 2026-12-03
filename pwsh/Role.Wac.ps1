@@ -276,7 +276,15 @@ function New-WacVirtualizationAnswerFile {
     $protected = ConvertTo-SecureString -String $password -AsPlainText -Force | ConvertFrom-SecureString
 
     $path = Join-Path -Path $env:TEMP -ChildPath ("wac-vmode-{0}.ini" -f ([guid]::NewGuid().ToString("N")))
+    # The section header is REQUIRED and Microsoft's documented example leaves it out
+    # (deploy/install, 2026-11-19). The installer reads every key from [Configuration]
+    # with the ordinary INI API, so a file of bare keys is "applied" in a millisecond,
+    # sets nothing, and the silent install then stops at a message box asking for the
+    # PostgreSQL username, password and port. Read out of the installer's own script on
+    # 2026-12-03 after exactly that bench failure; a key it does take logs
+    # "Setting <key> from custom config file" in the install log.
     $lines = @(
+        "[Configuration]",
         "Mode=Virtualization",
         "PostgreSQLUsername=$user",
         "PostgreSQLPassword=$protected",
@@ -369,6 +377,10 @@ function Install-WacGateway {
 
         # 3010 is "installed, wants a restart" - the gateway itself does not need one.
         if (($process.ExitCode -ne 0) -and ($process.ExitCode -ne 3010)) {
+            if ($process.ExitCode -eq 1202) {
+                Write-Log "Exit 1202 is the installer's requirements check - Virtualization Mode wants 4 logical processors, 8 GB of memory and 10 GB free" -Tag "Error"
+                Write-Log "    The 'ParseVModeRequirements' line in '$installLog' says which: 0 passed, 1 failed" -Tag "Info"
+            }
             throw "$filePath exited with code $($process.ExitCode). See '$installLog'."
         }
         if ($process.ExitCode -eq 3010) {
@@ -1292,6 +1304,22 @@ function Test-WacPrerequisite {
         if ([string]::IsNullOrWhiteSpace((Get-ConfigText -InputObject $virtualization -Name "postgresPassword" -Default ""))) {
             Write-Log "Virtualization Mode needs windowsAdminCenter.virtualization.postgresPassword - export the design with secrets included" -Tag "Error"
             $passed = $false
+        }
+        # The installer's own gate, asked here first: it refuses below 4 logical
+        # processors, 8 GB or 10 GB free with exit 1202 and a message box nobody sees in
+        # a silent run - after 385 MB were downloaded and a certificate enrolled
+        # (field-hit 2026-12-03, on a 2 vCPU guest).
+        try {
+            $system = Get-CimInstance -ClassName "Win32_ComputerSystem" -ErrorAction Stop
+            $cores  = [int]$system.NumberOfLogicalProcessors
+            $memory = [int][math]::Round([double]$system.TotalPhysicalMemory / 1GB)
+            $free   = [int][math]::Floor([double](Get-PSDrive -Name ($env:SystemDrive.TrimEnd(":")) -ErrorAction Stop).Free / 1GB)
+            if ($cores -lt 4)  { Write-Log "Virtualization Mode needs 4 logical processors - this server has $cores" -Tag "Error"; $passed = $false }
+            if ($memory -lt 8) { Write-Log "Virtualization Mode needs 8 GB of memory - this server has $memory GB" -Tag "Error"; $passed = $false }
+            if ($free -lt 10)  { Write-Log "Virtualization Mode needs 10 GB free on $env:SystemDrive - this server has $free GB" -Tag "Error"; $passed = $false }
+        }
+        catch {
+            Write-Log "Processor, memory and disk could not be read - the installer checks them itself and exits 1202 when they fall short" -Tag "Debug"
         }
         $hypervisor = $null
         try { $hypervisor = Get-WindowsFeature -Name "Hyper-V" -ErrorAction Stop } catch { $hypervisor = $null }
