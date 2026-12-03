@@ -277,14 +277,17 @@ function New-WacVirtualizationAnswerFile {
 
     $path = Join-Path -Path $env:TEMP -ChildPath ("wac-vmode-{0}.ini" -f ([guid]::NewGuid().ToString("N")))
     # The section header is REQUIRED and Microsoft's documented example leaves it out
-    # (deploy/install, 2026-11-19). The installer reads every key from [Configuration]
-    # with the ordinary INI API, so a file of bare keys is "applied" in a millisecond,
-    # sets nothing, and the silent install then stops at a message box asking for the
-    # PostgreSQL username, password and port. Read out of the installer's own script on
-    # 2026-12-03 after exactly that bench failure; a key it does take logs
-    # "Setting <key> from custom config file" in the install log.
+    # (deploy/install, 2026-11-19). The installer reads the answer file through the same
+    # helper it reads its own recorded settings file with, and that helper's section is
+    # [AppSettings] - so a file of bare keys is "applied" in a millisecond, sets nothing,
+    # and the silent install stops at a message box asking for the PostgreSQL username,
+    # password and port. Read out of the installer's compiled script on 2026-12-03 after
+    # exactly that bench failure. [Configuration] was the first reading and was wrong:
+    # that string is the installer's telemetry category, not a section. A key that IS
+    # taken logs "Setting <key> from custom config file" in the install log - no such
+    # line means the section is still not the one being read.
     $lines = @(
-        "[Configuration]",
+        "[AppSettings]",
         "Mode=Virtualization",
         "PostgreSQLUsername=$user",
         "PostgreSQLPassword=$protected",
