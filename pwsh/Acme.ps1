@@ -470,6 +470,55 @@ function Write-InternalCaEnrollmentDiagnosis {
 
 # Enrolls against the PKI this toolbox builds. The machine account needs the
 # template's Enroll right, which is what the studio's enrollment mapping grants.
+# The certificate an earlier enrollment left in the store, when it is still the one the
+# design describes and still comfortably inside its life. Get-Certificate has no notion of
+# "already have one": every call is a new request, a new key and a new row in the CA's
+# database, and this function is what the nightly task runs - so without this check every
+# role that takes its certificate from the internal CA was issued a fresh one every night
+# (field-hit 2026-12-02 on the SCEP tier; WAC, Remote Desktop, Exchange and the S2D
+# listener walk the same path). ACME never had the problem because Posh-ACME declines a
+# renewal that is not due.
+#
+# Matched on what makes it OURS and nothing looser: a private key, the design's subject,
+# every one of the design's names, an issuer that is not itself, and an enrollment
+# template extension - which only an enterprise CA writes, so a Let's Encrypt or
+# self-signed certificate for the same names is never mistaken for it. The window is the
+# one Windows autoenrollment uses, 80% of the lifetime gone, with thirty days as the
+# floor for a short-lived template.
+# shortcut: the template NAME is not compared - a v2 template extension carries an OID,
+# and resolving it gives the display name, not templateName. A design that moves to
+# another template is applied with -ForceRenewal; compare OIDs if that ever bites.
+function Get-InternalCaCurrentCertificate {
+    param(
+        [Parameter(Mandatory)][string]$Subject,
+        [string[]]$DnsName = @()
+    )
+
+    $templateOids = @("1.3.6.1.4.1.311.21.7", "1.3.6.1.4.1.311.20.2")
+    $now = Get-Date
+    $best = $null
+
+    $candidates = @()
+    try { $candidates = @(Get-ChildItem -Path "Cert:\LocalMachine\My" -ErrorAction Stop) } catch { $candidates = @() }
+
+    foreach ($candidate in $candidates) {
+        if (-not $candidate.HasPrivateKey) { continue }
+        if (-not ([string]$candidate.Subject).Equals($Subject, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (([string]$candidate.Issuer).Equals([string]$candidate.Subject, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ($candidate.NotBefore -gt $now) { continue }
+        if (@($candidate.Extensions | Where-Object { $templateOids -contains [string]$_.Oid.Value }).Count -eq 0) { continue }
+
+        $held = @($candidate.DnsNameList | ForEach-Object { ([string]$_.Unicode).ToLowerInvariant() })
+        if (@($DnsName | Where-Object { $held -notcontains ([string]$_).ToLowerInvariant() }).Count -gt 0) { continue }
+
+        $window = [math]::Max(30.0, ($candidate.NotAfter - $candidate.NotBefore).TotalDays * 0.2)
+        if (($candidate.NotAfter - $now).TotalDays -le $window) { continue }
+
+        if (($null -eq $best) -or ($candidate.NotAfter -gt $best.NotAfter)) { $best = $candidate }
+    }
+    return $best
+}
+
 function New-InternalCaCertificate {
     param([Parameter(Mandatory)][object]$Certificate)
 
@@ -485,6 +534,17 @@ function New-InternalCaCertificate {
 
     $dnsNames = @(Get-CertificateNameList -Certificate $Certificate)
     $subject  = "CN=" + $dnsNames[0]
+
+    if ($script:forceRenewal) {
+        Write-Log "Forcing a new enrollment for '$subject' - the certificate is not necessarily due" -Tag "Run"
+    }
+    else {
+        $held = Get-InternalCaCurrentCertificate -Subject $subject -DnsName $dnsNames
+        if ($null -ne $held) {
+            Write-Log ("Keeping {0} for '{1}' - good until {2}, not due yet" -f $held.Thumbprint, $subject, $held.NotAfter.ToString("yyyy-MM-dd")) -Tag "Info"
+            return [string]$held.Thumbprint
+        }
+    }
 
     Write-Log "Enrolling for '$subject' from template '$template'" -Tag "Run"
     try {
