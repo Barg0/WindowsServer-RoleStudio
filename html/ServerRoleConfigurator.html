@@ -4854,6 +4854,7 @@ const FSLOGIX_SETTINGS = [
 const FSLOGIX_PROFILE_GROUPS = ["RDS - Users", "AVD - Users"];
 
 const RDS_FSLOGIX_GPO_NAME = "C - RDS - FSLogix";
+const RDS_PORTAL_GPO_NAME = "C - RDS CB - Desktop in portal";
 /* Referenced, never created - the same rule the AD CS policy objects follow. The object
    lives under CN=SOM,CN=WMIPolicy,CN=System and is written by the sibling
    ActiveDirectory-ToolKit from its own config/WmiFilters.json; two tools correcting one
@@ -5010,6 +5011,12 @@ function defaultRds() {
        editable rows like any other once they are in the list. */
     remoteApps: {
       enabled: false, officeX64: true, showDesktopInPortal: false, items: [],
+      /* What keeps ShowInPortal written between runs: the broker's own scheduled task
+         (repairs five minutes after a restart, and mails) or a policy object the domain
+         controller run creates (no script on the broker, but the desktop can be missing
+         until the next policy refresh after a restart, and nobody is told). */
+      portalMethod: "task",
+      portalPolicy: { name: RDS_PORTAL_GPO_NAME, linkTo: [] },
       /* On by default, and only ever reachable once showDesktopInPortal is on. Windows
          clears that value on every broker restart, so a design that asks for the desktop
          on the portal and registers nothing to re-assert it has asked for something that
@@ -5175,7 +5182,8 @@ function rdsEnabled() { return isRoleOn("Remote-Desktop-Services"); }
    ShowInPortal - a scheduled task that repairs a value nobody asked for would be
    repairing somebody's manual decision every hour. */
 function rdsPortalWatchdogRelevant() {
-  return rdsEnabled() && !!state.rds.remoteApps.enabled && !!state.rds.remoteApps.showDesktopInPortal;
+  return rdsEnabled() && !!state.rds.remoteApps.enabled && !!state.rds.remoteApps.showDesktopInPortal &&
+    state.rds.remoteApps.portalMethod !== "groupPolicy";
 }
 function rdsPortalWatchdogOn() {
   return rdsPortalWatchdogRelevant() && !!state.rds.remoteApps.portalWatchdog.enabled;
@@ -10093,7 +10101,18 @@ function validateRdsSection(issues, error, warn) {
       }
     });
 
-    if (rds.remoteApps.showDesktopInPortal) {
+    if (rds.remoteApps.showDesktopInPortal && rds.remoteApps.portalMethod === "groupPolicy") {
+      const portalPolicy = rds.remoteApps.portalPolicy;
+      if (!String(portalPolicy.name || "").trim()) {
+        error(where, "The policy object that keeps the desktop on the portal needs a name.", "rds.remoteApps.portalPolicy.name");
+      }
+      validateGpoLinkList(portalPolicy.linkTo, where, "rds.remoteApps.portalPolicy.linkTo", "the portal policy", error);
+      if (!gpoLinkList(portalPolicy.linkTo).length) {
+        warn(where, "The portal policy is not linked anywhere, so it never reaches the broker and the desktop leaves the portal at the " +
+          "next restart. Name the organizational unit the connection broker is in.");
+      }
+    }
+    else if (rds.remoteApps.showDesktopInPortal) {
       const watchdog = rds.remoteApps.portalWatchdog;
       if (!watchdog.enabled) {
         warn(where, "The full desktop is put on the portal but nothing re-asserts it. Windows clears <code>ShowInPortal</code> on every " +
@@ -12383,6 +12402,13 @@ function buildRdsSection(includeSecrets) {
     remoteApps: {
       enabled: !!rds.remoteApps.enabled,
       showDesktopInPortal: !!rds.remoteApps.showDesktopInPortal,
+      portalMethod: (rds.remoteApps.portalMethod === "groupPolicy") ? "groupPolicy" : "task",
+      portalPolicy: {
+        name: String(rds.remoteApps.portalPolicy.name || RDS_PORTAL_GPO_NAME).trim(),
+        /* A computer policy for one machine: the OU the connection broker is in. The
+           run filters it to the broker's own account on top of that. */
+        linkTo: gpoLinkList(rds.remoteApps.portalPolicy.linkTo)
+      },
       portalWatchdog: buildRdsPortalWatchdogSection(),
       items: enabledRemoteApps().map(function (item) {
         return {
@@ -13753,6 +13779,11 @@ function applyRdsDocument(target, source) {
   if (source.remoteApps) {
     target.remoteApps.enabled = !!source.remoteApps.enabled;
     target.remoteApps.showDesktopInPortal = !!source.remoteApps.showDesktopInPortal;
+    target.remoteApps.portalMethod = (source.remoteApps.portalMethod === "groupPolicy") ? "groupPolicy" : "task";
+    if (source.remoteApps.portalPolicy) {
+      target.remoteApps.portalPolicy.name = String(source.remoteApps.portalPolicy.name || RDS_PORTAL_GPO_NAME);
+      target.remoteApps.portalPolicy.linkTo = applyGpoLinkList(source.remoteApps.portalPolicy.linkTo || [], "");
+    }
     applyRdsPortalWatchdog(target.remoteApps.portalWatchdog, source.remoteApps.portalWatchdog);
     target.remoteApps.items = (source.remoteApps.items || []).map(function (item) {
       const app = createRemoteApp(item);
@@ -14415,6 +14446,13 @@ function mergeRdsState(target, source) {
   target.remoteApps.enabled = !!remoteApps.enabled;
   target.remoteApps.officeX64 = remoteApps.officeX64 !== false;
   target.remoteApps.showDesktopInPortal = !!remoteApps.showDesktopInPortal;
+  target.remoteApps.portalMethod = (remoteApps.portalMethod === "groupPolicy") ? "groupPolicy" : "task";
+  if (remoteApps.portalPolicy) {
+    target.remoteApps.portalPolicy.name = String(remoteApps.portalPolicy.name || RDS_PORTAL_GPO_NAME);
+    target.remoteApps.portalPolicy.linkTo = (remoteApps.portalPolicy.linkTo || []).map(function (entry) {
+      return createGpoLink(entry && entry.dn);
+    });
+  }
   applyRdsPortalWatchdog(target.remoteApps.portalWatchdog, remoteApps.portalWatchdog);
   target.remoteApps.items = (remoteApps.items || []).map(function (item) {
     const app = createRemoteApp(item);
@@ -20824,6 +20862,31 @@ function renderRdsPortalMailCard() {
 /* The scheduled task that keeps the value written. A fold rather than a card of its own,
    and directly under the toggle it defends: it is not a separate feature, it is the half
    of that toggle that makes it survive a reboot. */
+/* The other way to keep ShowInPortal written: a computer policy for the broker alone. */
+function renderRdsPortalPolicyFold() {
+  const policy = state.rds.remoteApps.portalPolicy;
+
+  return infoBox("The <strong>domain controller</strong> run creates this object: it carries <code>ShowInPortal</code> for this " +
+      "collection and tells the broker to re-apply registry policy at every refresh, changed or not - without that, Windows would " +
+      "apply it once and never repair it. It is filtered to the <strong>connection broker's computer account</strong>, so nothing " +
+      "else in the same organizational unit reads it. No task is registered on the broker, and a task an earlier run registered " +
+      "is removed.") +
+    fieldText({ label: "Policy object name", path: "rds.remoteApps.portalPolicy.name", rerender: true, spellcheck: false,
+      placeholder: RDS_PORTAL_GPO_NAME, invalid: !String(policy.name || "").trim(),
+      hint: "Keep the <code>C - RDS CB -</code> prefix - CB for the connection broker it applies to." }) +
+    renderGpoLinkList({
+      label: "Link it to the organizational unit the broker is in",
+      path: "rds.remoteApps.portalPolicy.linkTo",
+      list: policy.linkTo,
+      placeholderPrefix: "OU=RDS,OU=Servers",
+      emptyText: "Not linked. The object is created and the broker never reads it.",
+      hint: hintPair("A <strong>computer</strong> policy for one machine.",
+        "The run links to a container that <strong>already exists</strong> and never creates one. The registry key is named after " +
+        "the collection's alias, which the domain controller derives from the collection name; the broker's own run checks that " +
+        "guess against the real alias and warns when they differ.")
+    });
+}
+
 function renderRdsPortalWatchdogFold() {
   const watchdog = state.rds.remoteApps.portalWatchdog;
   const mails = !!watchdog.notification.enabled;
@@ -20970,7 +21033,15 @@ function renderRdsRemoteAppCard() {
           sub: "Writes the collection's <code>ShowInPortal</code> registry value on the broker, so the desktop stays on RD Web beside " +
             "the applications - there has been no supported way to publish both since Server 2012. Windows clears the value on a " +
             "broker restart and on any collection change; every run puts it back." }) +
-        (remoteApps.showDesktopInPortal ? renderRdsPortalWatchdogFold() : "") +
+        (remoteApps.showDesktopInPortal
+          ? fieldSelect({ label: "Kept there by", path: "rds.remoteApps.portalMethod", rerender: true,
+              choices: [{ id: "task", label: "A scheduled task on the broker" },
+                        { id: "groupPolicy", label: "A Group Policy object, from the domain controller run" }],
+              hint: hintPair("Windows clears the value at every broker restart - something has to write it back.",
+                "The task repairs it five minutes after a restart and can mail when it had to. The policy needs no script on the " +
+                "broker, but it is written back only at a policy refresh - up to about two hours after a restart - and it is silent.") }) +
+            (remoteApps.portalMethod === "groupPolicy" ? renderRdsPortalPolicyFold() : renderRdsPortalWatchdogFold())
+          : "") +
         warnBox("Publishing an application removes the full desktop from this collection's feed. If people need both, that is the " +
           "registry toggle above - or two collections, and a second session host to put the other one on.")
       : '<p class="hint">' + hintPair(

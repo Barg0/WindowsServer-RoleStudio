@@ -1747,7 +1747,160 @@ function Test-RdsPortalWatchdogWanted {
 
     $remoteApps = Get-ConfigValue -InputObject $RemoteDesktop -Name "remoteApps"
     if (-not [bool](Get-ConfigValue -InputObject $remoteApps -Name "enabled" -Default $false)) { return $false }
+    # One mechanism per design: where a policy object keeps the value, the task is not
+    # registered and one an earlier run left behind is removed by the caller.
+    if (Test-RdsPortalPolicyMethod -RemoteDesktop $RemoteDesktop) { return $false }
     return [bool](Get-ConfigValue -InputObject $remoteApps -Name "showDesktopInPortal" -Default $false)
+}
+
+# ---------------------------[ The portal policy object ]---------------------------
+# The other way to keep ShowInPortal written between runs: a computer policy for the
+# broker, created on the domain controller run, instead of a task on the broker. Chosen
+# with remoteApps.portalMethod = "groupPolicy". What it trades away is stated in the
+# studio and is real: registry policy is re-applied at a refresh (90-120 minutes, and at
+# boot - which is BEFORE the broker's services rewrite the key), so the desktop can be
+# missing for up to about two hours after a restart where the task repairs it in five
+# minutes, and nothing mails.
+#
+# Written from the cmdlet documentation and never run. Two things to prove first on a
+# bench: that a registry-policy write to a key the broker service owns survives the way a
+# direct write does, and that a policy creating the key BEFORE the broker has populated
+# it (which Set-RdsDesktopInPortal deliberately refuses to do) does no harm.
+function Test-RdsPortalPolicyMethod {
+    param([object]$RemoteDesktop)
+
+    $remoteApps = Get-ConfigValue -InputObject $RemoteDesktop -Name "remoteApps"
+    return ((Get-ConfigText -InputObject $remoteApps -Name "portalMethod" -Default "task") -eq "groupPolicy")
+}
+
+# The alias the deployment gives a collection, GUESSED from its name: sixteen characters,
+# anything that is not a letter or a digit turned into an underscore ("Remote Desktop
+# Services" -> "Remote_Desktop_S"). The broker reads the real one out of root/CIMV2/rdms;
+# a domain controller cannot, and the registry path needs it. So this is a derivation the
+# broker's own run then checks - see the comparison in Invoke-RdsConfiguration.
+function Get-RdsCollectionAliasGuess {
+    param([string]$CollectionName = "")
+
+    $alias = [regex]::Replace([string]$CollectionName, "[^A-Za-z0-9]", "_")
+    if ($alias.Length -gt 16) { $alias = $alias.Substring(0, 16) }
+    return $alias
+}
+
+function Set-RdsPortalGpo {
+    param(
+        [Parameter(Mandatory)][object]$RemoteDesktop,
+        [Parameter(Mandatory)][object]$Topology
+    )
+
+    $remoteApps = Get-ConfigValue -InputObject $RemoteDesktop -Name "remoteApps"
+    if (-not (Test-RdsPortalPolicyMethod -RemoteDesktop $RemoteDesktop)) { return $true }
+    if (-not [bool](Get-ConfigValue -InputObject $remoteApps -Name "enabled" -Default $false)) { return $true }
+    if (-not [bool](Get-ConfigValue -InputObject $remoteApps -Name "showDesktopInPortal" -Default $false)) { return $true }
+    if (@(Get-ConfigArray -InputObject $remoteApps -Name "items").Count -eq 0) {
+        Write-Log "Nothing is published, so the desktop is on the feed anyway - no portal policy is needed" -Tag "Info"
+        return $true
+    }
+
+    $policy = Get-ConfigValue -InputObject $remoteApps -Name "portalPolicy"
+    $name = Get-ConfigText -InputObject $policy -Name "name" -Default "C - RDS CB - Desktop in portal"
+
+    # The broker is the only machine the value means anything on. A design that names
+    # none resolves to "this machine", which on this branch is the domain controller.
+    $broker = [string]$Topology.Broker
+    $brokerLabel = ($broker -split "\.")[0]
+    if ([string]::IsNullOrWhiteSpace($brokerLabel) -or $brokerLabel.Equals([string]$env:COMPUTERNAME, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Log "The design names no connection broker, so the portal policy has nobody to be filtered to - not created" -Tag "Error"
+        return $false
+    }
+
+    $alias = Get-RdsCollectionAliasGuess -CollectionName ([string]$Topology.CollectionName)
+    if ([string]::IsNullOrWhiteSpace($alias)) {
+        Write-Log "The collection has no name to derive the registry key from - the portal policy was not created" -Tag "Error"
+        return $false
+    }
+
+    if (-not (Get-Command -Name "New-GPO" -ErrorAction SilentlyContinue)) {
+        Write-Log "The GroupPolicy module is not available, so the portal policy was not created" -Tag "Error"
+        Write-Log "    Install-WindowsFeature -Name GPMC" -Tag "Error"
+        return $false
+    }
+
+    $existing = $null
+    try { $existing = Get-GPO -Name $name -ErrorAction SilentlyContinue } catch { $existing = $null }
+    if ($null -eq $existing) {
+        Write-Log "Creating the group policy object '$name'" -Tag "Run"
+        try {
+            $null = New-GPO -Name $name -Comment "Created by Windows Server Role Studio. Keeps the full desktop on the RD Web portal. Computer settings only, for the connection broker." -ErrorAction Stop
+        }
+        catch {
+            Write-Log "Could not create '$name': $($_.Exception.Message)" -Tag "Error"
+            return $false
+        }
+    }
+    else {
+        Write-Log "'$name' already exists - re-applying the settings this design describes" -Tag "Run"
+    }
+
+    # The value itself, and the switch that makes it a repair rather than a one-off:
+    # by default the registry extension skips an object that has not changed, which would
+    # write ShowInPortal once and never again after Windows cleared it.
+    $registryExtension = "HKLM\Software\Policies\Microsoft\Windows\Group Policy\{35378EAC-683F-11D2-A89A-00C04FBBCFA2}"
+    $values = @(
+        @{ Key = "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Terminal Server\CentralPublishedResources\PublishedFarms\$alias\RemoteDesktops\$alias"; ValueName = "ShowInPortal"; Value = 1 },
+        @{ Key = $registryExtension; ValueName = "NoGPOListChanges"; Value = 0 },
+        @{ Key = $registryExtension; ValueName = "NoBackgroundPolicy"; Value = 0 }
+    )
+    foreach ($value in $values) {
+        try {
+            $null = Set-GPRegistryValue -Name $name -Key $value.Key -ValueName $value.ValueName -Type DWord -Value ([int]$value.Value) -ErrorAction Stop
+        }
+        catch {
+            Write-Log "Could not set '$($value.ValueName)' in '$name': $($_.Exception.Message)" -Tag "Error"
+            return $false
+        }
+        Write-Log "    $($value.Key)\$($value.ValueName) = $($value.Value)" -Tag "Debug"
+    }
+    Write-Log "'$name' writes ShowInPortal for the collection alias '$alias'" -Tag "Ok"
+    Write-Log "    The alias is derived from the collection name - the broker's own run checks it against the real one" -Tag "Info"
+
+    try {
+        $gpo = Get-GPO -Name $name -ErrorAction Stop
+        $gpo.GpoStatus = "UserSettingsDisabled"
+    }
+    catch {
+        Write-Log "Could not disable the user half of '$name': $($_.Exception.Message)" -Tag "Warn"
+    }
+
+    # Filtered to the broker's own account: apply for it, read-only for everybody else.
+    # Read has to stay - an object the broker's domain controllers cannot read is one
+    # that never applies. A failure here leaves the object applying to every computer in
+    # the linked container, which writes a value nothing but a broker reads.
+    $filtered = $false
+    try {
+        $null = Set-GPPermission -Name $name -TargetName ($brokerLabel + '$') -TargetType Computer -PermissionLevel GpoApply -ErrorAction Stop
+        # Named by SID and translated, never by its English name - see Directory.ps1.
+        $everyone = Get-StudioWellKnownAccountName -WellKnown AuthenticatedUserSid -Label "Authenticated Users"
+        if ($everyone.Contains("\")) { $everyone = ($everyone -split "\\", 2)[1] }
+        if (-not [string]::IsNullOrWhiteSpace($everyone)) {
+            $null = Set-GPPermission -Name $name -TargetName $everyone -TargetType Group -PermissionLevel GpoRead -Replace -ErrorAction Stop
+            $filtered = $true
+        }
+    }
+    catch {
+        Write-Log "Could not filter '$name' to '$brokerLabel': $($_.Exception.Message)" -Tag "Warn"
+    }
+    if ($filtered) {
+        Write-Log "'$name' applies to '$brokerLabel' only" -Tag "Ok"
+    }
+    else {
+        Write-Log "    '$name' is not filtered - it applies to every computer where it is linked. In GPMC: Scope, Security Filtering, leave only '$brokerLabel'" -Tag "Warn"
+    }
+
+    $linked = Set-StudioGpoLink -Name $name -TargetDn @(Get-StudioGpoLinkTarget -InputObject $policy -Name "linkTo") `
+        -UnlinkedNote "it changes nothing until you link it where the connection broker is"
+
+    Write-Log "    Applied at a policy refresh, so after a broker restart the desktop can be missing for up to about two hours" -Tag "Info"
+    return $linked
 }
 
 function Unregister-RdsPortalTask {
@@ -2342,6 +2495,10 @@ function Invoke-RdsConfiguration {
         # and it is independent of them - a group that failed above does not stop it.
         if (-not (Set-RdsFsLogixGpo -RemoteDesktop $rds)) { $allSynced = $false }
 
+        # The object that keeps the desktop on the portal, where the design chose a
+        # policy over the broker's task. Its own gate - a no-op for every other design.
+        if (-not (Set-RdsPortalGpo -RemoteDesktop $rds -Topology (Get-RdsTopology -RemoteDesktop $rds))) { $allSynced = $false }
+
         # And the namespace. The topology is resolved here rather than passed down
         # because this branch runs before Get-RdsTopology is reached below - a domain
         # controller is not a part of the farm and never gets that far.
@@ -2514,8 +2671,25 @@ function Invoke-RdsConfiguration {
 
     # After the applications: publishing the first one is what takes the desktop off the
     # feed, so putting it back has to come second.
-    if (-not (Set-RdsDesktopInPortal -CollectionName $collectionName -RemoteDesktop $rds).Ok) {
+    $portal = Set-RdsDesktopInPortal -CollectionName $collectionName -RemoteDesktop $rds
+    if (-not $portal.Ok) {
         $manualSteps += "the full desktop could not be put back on the portal"
+    }
+
+    # The policy object was written on a domain controller, which had to GUESS the
+    # collection alias from its name. This is the machine that knows the real one, so
+    # this is where a wrong guess is caught - otherwise the policy writes a key nothing
+    # reads and the desktop leaves the portal at the next restart with no error anywhere.
+    if ((Test-RdsPortalPolicyMethod -RemoteDesktop $rds) -and (-not [string]::IsNullOrWhiteSpace([string]$portal.Alias))) {
+        $guess = Get-RdsCollectionAliasGuess -CollectionName $collectionName
+        if ($guess -ne [string]$portal.Alias) {
+            Write-Log "The portal policy writes the alias '$guess' and this collection's alias is '$($portal.Alias)' - the policy does nothing here" -Tag "Warn"
+            Write-Log "    Edit the policy object's registry key to '...\PublishedFarms\$($portal.Alias)\RemoteDesktops\$($portal.Alias)', or use the scheduled task instead" -Tag "Warn"
+            $manualSteps += "the portal policy object names the wrong collection alias"
+        }
+        else {
+            Write-Log "The portal policy's alias '$guess' matches this collection" -Tag "Info"
+        }
     }
 
     # And it has to stay put between runs, which is the one thing a configuration run
